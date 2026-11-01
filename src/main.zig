@@ -431,10 +431,6 @@ fn handleEvent(machine: *Handler, device_context: *DeviceContext) !bool {
         machine.commit();
     }
 
-    if (key_not_click and device_context.input_event.code == KEY_RIGHTALT) {
-        return DebugError.EscapeHatch;
-    }
-
     // the kernel sends x and y values in separate events:
     // first note x value, then y
     if (x_axis and machine.touch.stage == .Initialized) {
