@@ -58,42 +58,46 @@ const InputEvent = extern struct {
         return self.time_sec * 1000 + @divTrunc(self.time_usec, 1000);
     }
 };
+
 const DeviceContext = struct {
-    fd: i32,
+    file: std.Io.File,
+    writer: *std.Io.Writer,
     path: []u8,
     input_event: InputEvent,
-    fn setCapsLockLED(self: *DeviceContext, value: i32) void {
-        _ = linux.write(self.fd, @ptrCast(&InputEvent{
+    fn setCapsLockLED(self: *DeviceContext, value: i32) !void {
+        try self.writer.writeAll(@ptrCast(&InputEvent{
             .type = EV_LED,
             .code = LED_CAPSL,
             .value = value,
             .time_sec = 0,
             .time_usec = 0,
-        }), @sizeOf(InputEvent));
+        }));
     }
-    fn sync(self: *DeviceContext) void {
-        _ = linux.write(self.fd, @ptrCast(&std.mem.zeroes(InputEvent)), @sizeOf(InputEvent));
+    fn sync(self: *DeviceContext) !void {
+        try self.writer.writeAll(@ptrCast(&std.mem.zeroes(InputEvent)));
+        return self.writer.flush();
     }
 };
 
 const VirtualDevice = struct {
-    fd: i32,
+    file: std.Io.File,
+    writer: *std.Io.Writer,
 
-    fn dispatch(self: *VirtualDevice, transaction: []const u8) void {
-        // TODO: handle EINTR
-        _ = linux.write(self.fd, @ptrCast(transaction), transaction.len);
+    fn dispatch(self: *VirtualDevice, transaction: []const u8) !void {
+        try self.writer.writeAll(transaction);
     }
 
-    fn sendEvent(self: *VirtualDevice, typ: u16, code: u16, value: i32) void {
-        self.dispatch(@ptrCast(&InputEvent{ .code = code, .type = typ, .value = value, .time_sec = 0, .time_usec = 0 }));
+    fn sendEvent(self: *VirtualDevice, typ: u16, code: u16, value: i32) !void {
+        return self.dispatch(@ptrCast(&InputEvent{ .code = code, .type = typ, .value = value, .time_sec = 0, .time_usec = 0 }));
     }
 
-    fn sync(self: *VirtualDevice) void {
-        self.sendEvent(EV_SYN, SYN_REPORT, 0);
+    fn sync(self: *VirtualDevice) !void {
+        try self.sendEvent(EV_SYN, SYN_REPORT, 0);
+        return self.writer.flush();
     }
 
-    fn sendKey(self: *VirtualDevice, code: u16, value: i32) void {
-        self.sendEvent(EV_KEY, code, value);
+    fn sendKey(self: *VirtualDevice, code: u16, value: i32) !void {
+        return self.sendEvent(EV_KEY, code, value);
     }
 };
 
@@ -141,13 +145,13 @@ const Handler = struct {
         }
     }
 
-    fn commit(self: *Handler) void {
+    fn commit(self: *Handler) !void {
         for (0..self.modifiers.len) |i| {
-            self.virtual_device.sendKey(MODIFIERS[i], self.modifiers[i].state.value());
+            try self.virtual_device.sendKey(MODIFIERS[i], self.modifiers[i].state.value());
         }
-        self.virtual_device.sync();
-        self.keyboard.setCapsLockLED(self.indicator());
-        self.keyboard.sync();
+        try self.virtual_device.sync();
+        try self.keyboard.setCapsLockLED(self.indicator());
+        try self.keyboard.sync();
     }
 
     fn indicator(self: *Handler) i32 {
@@ -264,49 +268,61 @@ pub fn main(init: std.process.Init) !void {
     var keyboard_pb: [input_device_max_size]u8 = undefined;
     var touchpad_pb: [input_device_max_size]u8 = undefined;
 
-    // pb must live as long as device
+    // *_pb pathbufs must live as long as device
     var keyboard = DeviceContext{
-        .fd = 0,
         .input_event = undefined,
         .path = try detectDevice(&keyboard_pb, .Keyboard, io),
+        .file = undefined,
+        .writer = undefined,
     };
 
-    const keyboard_file = std.Io.Dir.openFileAbsolute(io, keyboard.path, .{ .mode = .read_write, .lock_nonblocking = true }) catch |err| {
+    keyboard.file = std.Io.Dir.openFileAbsolute(io, keyboard.path, .{ .mode = .read_write, .lock_nonblocking = true }) catch |err| {
         std.log.err("failed to open keyboard device: {s}", .{keyboard.path});
         return err;
     };
-    defer keyboard_file.close(io);
-    keyboard.fd = keyboard_file.handle;
+    defer keyboard.file.close(io);
+    var keyboard_buffer: [@sizeOf(InputEvent) * 2]u8 = undefined;
+    var keyboard_writer = keyboard.file.writer(io, &keyboard_buffer);
+    keyboard.writer = &keyboard_writer.interface;
 
     var touchpad = DeviceContext{
-        .fd = 0,
         .input_event = undefined,
         .path = try detectDevice(&touchpad_pb, .Touchpad, io),
+        .file = undefined,
+        .writer = undefined, // can stay undefined as we don't write to the touchpad
     };
 
-    const touchpad_file = std.Io.Dir.openFileAbsolute(io, touchpad.path, .{ .mode = .read_only, .lock_nonblocking = true }) catch |err| {
+    touchpad.file = std.Io.Dir.openFileAbsolute(io, touchpad.path, .{ .mode = .read_only, .lock_nonblocking = true }) catch |err| {
         std.log.err("failed to open touchpad device: {s}", .{touchpad.path});
         return err;
     };
-    defer touchpad_file.close(io);
-    touchpad.fd = touchpad_file.handle;
+    defer touchpad.file.close(io);
 
     try io.sleep(.fromSeconds(1), .awake);
 
-    _ = linux.ioctl(keyboard.fd, EVIOCSCLOCKID, CLOCK_MONOTONIC);
-    _ = linux.ioctl(keyboard.fd, EVIOCGRAB, 1);
-    defer _ = linux.ioctl(keyboard.fd, EVIOCGRAB, 0);
+    _ = linux.ioctl(keyboard.file.handle, EVIOCSCLOCKID, CLOCK_MONOTONIC);
+    _ = linux.ioctl(keyboard.file.handle, EVIOCGRAB, 1);
+    defer _ = linux.ioctl(keyboard.file.handle, EVIOCGRAB, 0);
 
-    _ = linux.ioctl(touchpad.fd, EVIOCSCLOCKID, CLOCK_MONOTONIC);
+    _ = linux.ioctl(touchpad.file.handle, EVIOCSCLOCKID, CLOCK_MONOTONIC);
 
     try io.sleep(.fromSeconds(1), .awake);
 
-    const uinput_fd: i32 = @intCast(linux.open("/dev/uinput", .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0o644));
-    defer _ = linux.close(uinput_fd);
+    var virtual_device = VirtualDevice{ .file = undefined, .writer = undefined };
+    virtual_device.file = std.Io.Dir.openFileAbsolute(io, "/dev/uinput", .{ .mode = .write_only, .lock_nonblocking = true }) catch |err| {
+        std.log.err("failed to open uinput to create virtual device", .{});
+        return err;
+    };
 
-    _ = linux.ioctl(uinput_fd, UI_SET_EVBIT, EV_KEY);
+    defer virtual_device.file.close(io);
+
+    var virtual_device_buffer: [16 * @sizeOf(InputEvent)]u8 = undefined;
+    var virtual_device_writer = virtual_device.file.writerStreaming(io, &virtual_device_buffer);
+    virtual_device.writer = &virtual_device_writer.interface;
+
+    _ = linux.ioctl(virtual_device.file.handle, UI_SET_EVBIT, EV_KEY);
     for (0..KEY_CNT) |i| {
-        _ = linux.ioctl(uinput_fd, UI_SET_KEYBIT, i);
+        _ = linux.ioctl(virtual_device.file.handle, UI_SET_KEYBIT, i);
     }
 
     var setup = std.mem.zeroes(UInputSetup);
@@ -318,20 +334,18 @@ pub fn main(init: std.process.Init) !void {
         setup.name[i] = v;
     }
 
-    _ = linux.ioctl(uinput_fd, UI_DEV_SETUP, @intFromPtr(&setup));
-    _ = linux.ioctl(uinput_fd, UI_DEV_CREATE, 0);
+    _ = linux.ioctl(virtual_device.file.handle, UI_DEV_SETUP, @intFromPtr(&setup));
+    _ = linux.ioctl(virtual_device.file.handle, UI_DEV_CREATE, 0);
 
-    defer _ = linux.ioctl(uinput_fd, UI_DEV_DESTROY, 0);
-
-    var virtual_device = VirtualDevice{ .fd = uinput_fd };
+    defer _ = linux.ioctl(virtual_device.file.handle, UI_DEV_DESTROY, 0);
 
     var ring = try linux.IoUring.init(16, 0);
     defer ring.deinit();
 
-    std.debug.print("latched to {s}\n", .{keyboard.path});
+    std.log.info("latched to keyboard {s}\n", .{keyboard.path});
 
-    _ = try ring.read(@intFromPtr(&keyboard), keyboard.fd, .{ .buffer = @ptrCast(&keyboard.input_event) }, 0);
-    _ = try ring.read(@intFromPtr(&touchpad), touchpad.fd, .{ .buffer = @ptrCast(&touchpad.input_event) }, 0);
+    _ = try ring.read(@intFromPtr(&keyboard), keyboard.file.handle, .{ .buffer = @ptrCast(&keyboard.input_event) }, 0);
+    _ = try ring.read(@intFromPtr(&touchpad), touchpad.file.handle, .{ .buffer = @ptrCast(&touchpad.input_event) }, 0);
 
     var machine: Handler = .{
         .keyboard = &keyboard,
@@ -347,7 +361,9 @@ pub fn main(init: std.process.Init) !void {
     };
 
     while (true) {
-        _ = try ring.submit_and_wait(1);
+        _ = ring.submit_and_wait(1) catch |err| {
+            if (err == error.SignalInterrupt) continue;
+        };
         try consumeAndRequeue(&ring, &machine, &timer);
     }
 }
@@ -360,7 +376,7 @@ fn consumeAndRequeue(ring: *linux.IoUring, machine: *Handler, timer: *const linu
     if (cqe.res != @sizeOf(InputEvent)) {
         if (cqe.user_data != machine.touch.active_timer_id) return;
         machine.unlatch();
-        machine.commit();
+        try machine.commit();
         return;
     }
 
@@ -370,7 +386,7 @@ fn consumeAndRequeue(ring: *linux.IoUring, machine: *Handler, timer: *const linu
 
     const triggerTimer = try handleEvent(machine, device_context);
     if (triggerTimer) _ = try ring.timeout(machine.touch.active_timer_id, timer, 0, 0);
-    _ = try ring.read(device_context_ptr, device_context.fd, .{ .buffer = @ptrCast(&device_context.input_event) }, 0);
+    _ = try ring.read(device_context_ptr, device_context.file.handle, .{ .buffer = @ptrCast(&device_context.input_event) }, 0);
 }
 
 fn handleEvent(machine: *Handler, device_context: *DeviceContext) !bool {
@@ -405,14 +421,14 @@ fn handleEvent(machine: *Handler, device_context: *DeviceContext) !bool {
 
     if (released_beyond_circle) {
         machine.unlatch();
-        machine.commit();
+        try machine.commit();
     }
 
     if (catchall_key) {
-        machine.virtual_device.dispatch(@ptrCast(&device_context.input_event));
-        machine.virtual_device.sync();
+        try machine.virtual_device.dispatch(@ptrCast(&device_context.input_event));
+        try machine.virtual_device.sync();
         machine.unlatch();
-        machine.commit();
+        try machine.commit();
     }
 
     if (passthrough_modifier) {
@@ -421,14 +437,14 @@ fn handleEvent(machine: *Handler, device_context: *DeviceContext) !bool {
         } else {
             machine.modifiers[modifier_index.?].state = .Locked;
         }
-        machine.virtual_device.dispatch(@ptrCast(&device_context.input_event));
-        machine.virtual_device.sync();
-        machine.commit();
+        try machine.virtual_device.dispatch(@ptrCast(&device_context.input_event));
+        try machine.virtual_device.sync();
+        try machine.commit();
     }
 
     if (modifier_key_pressed) {
         machine.modifierPressed(modifier_index.?, device_context.input_event.timeMilliseconds());
-        machine.commit();
+        try machine.commit();
     }
 
     // the kernel sends x and y values in separate events:
