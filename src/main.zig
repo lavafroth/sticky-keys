@@ -143,7 +143,10 @@ const Handler = struct {
 
     fn unlatch(self: *Handler) void {
         for (0..self.modifiers.len) |i| {
-            if (self.modifiers[i].state == .Latched) self.modifiers[i].state = .Free;
+            if (self.modifiers[i].state == .Latched) {
+                self.modifiers[i].state = .Free;
+                self.modifiers[i].last = 0;
+            }
         }
     }
 
