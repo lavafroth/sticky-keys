@@ -32,6 +32,8 @@ pub const BTN_TOUCH = 0x14a;
 
 const MODIFIERS = [_]u16{ KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTMETA, KEY_RIGHTMETA, KEY_LEFTALT, KEY_RIGHTALT };
 
+const TIMEOUT_MARKER = std.mem.readInt(u64, "TIMEOUT\x00", .big);
+
 pub const UInputSetup = extern struct {
     bustype: u16,
     vendor: u16,
@@ -129,7 +131,7 @@ const Touch = struct {
     ended: Point2D,
     last_ms: i64,
     stage: TouchStage,
-    active_timer_id: u64,
+    active_timer_id: u8,
 };
 
 const Handler = struct {
@@ -194,6 +196,7 @@ const read_buffer_size = 4096;
 const line_buffer_size = 256;
 
 const DeviceDetectionError = error{NoKeyboardFound};
+const RuntimeError = error{DeviceDisconnected};
 const DebugError = error{EscapeHatch};
 
 /// Greedily fills the pb buffer with the name of the first
@@ -363,6 +366,7 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         _ = ring.submit_and_wait(1) catch |err| {
             if (err == error.SignalInterrupt) continue;
+            return err;
         };
         try consumeAndRequeue(&ring, &machine, &timer);
     }
@@ -373,20 +377,28 @@ fn consumeAndRequeue(ring: *linux.IoUring, machine: *Handler, timer: *const linu
     const cqe = ring.cq.cqes[head];
     defer ring.cq_advance(1);
 
-    if (cqe.res != @sizeOf(InputEvent)) {
-        if (cqe.user_data != machine.touch.active_timer_id) return;
+    if (cqe.user_data & TIMEOUT_MARKER == TIMEOUT_MARKER and linux.errno(cqe.res) == .TIME) {
+        if (cqe.user_data & 0xff != machine.touch.active_timer_id) return;
         machine.unlatch();
         try machine.commit();
         return;
+    }
+
+    if (linux.errno(cqe.res) == .NODEV) {
+        return RuntimeError.DeviceDisconnected;
     }
 
     // cater to whichever device sends an event
     const device_context_ptr = cqe.user_data;
     const device_context: *DeviceContext = @ptrFromInt(device_context_ptr);
 
-    const triggerTimer = try handleEvent(machine, device_context);
-    if (triggerTimer) _ = try ring.timeout(machine.touch.active_timer_id, timer, 0, 0);
-    _ = try ring.read(device_context_ptr, device_context.file.handle, .{ .buffer = @ptrCast(&device_context.input_event) }, 0);
+    if (cqe.res != @sizeOf(InputEvent)) {
+        std.log.warn("got incomplete input event data from device: {d} bytes instead of 24\n", .{cqe.res});
+    } else {
+        const triggerTimer = try handleEvent(machine, device_context);
+        if (triggerTimer) _ = try ring.timeout(TIMEOUT_MARKER | machine.touch.active_timer_id, timer, 0, 0);
+    }
+    _ = try ring.read(cqe.user_data, device_context.file.handle, .{ .buffer = @ptrCast(&device_context.input_event) }, 0);
 }
 
 fn handleEvent(machine: *Handler, device_context: *DeviceContext) !bool {
