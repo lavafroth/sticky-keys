@@ -545,3 +545,37 @@ test "test handler lock" {
     try std.testing.expect(machine.modifiers[0].state == .Locked);
     try std.testing.expect(machine.modifiers[0].last == now);
 }
+
+test "test latch-release quick succession yields no lock" {
+    var machine: Handler = .{
+        .config = &config.default,
+        .keyboard = undefined,
+        .virtual_device = undefined,
+        .modifiers = std.mem.zeroes([8]Modifier),
+        .touch = std.mem.zeroes(Touch),
+    };
+
+    const began_ms = 400;
+    var now: i64 = began_ms;
+    machine.modifierPressed(0, now);
+    try std.testing.expect(machine.modifiers[0].state == .Latched);
+    try std.testing.expect(machine.modifiers[0].last == now);
+
+    // one millsecond later a key unlatches the modifier
+    now += 1;
+    machine.unlatch();
+    try std.testing.expect(machine.modifiers[0].state == .Free);
+    try std.testing.expect(machine.modifiers[0].last == 0);
+
+    // another millsecond later relatch
+    now += 1;
+    machine.modifierPressed(0, now);
+    try std.testing.expect(machine.modifiers[0].state == .Latched);
+    try std.testing.expect(machine.modifiers[0].last == now);
+
+    // one millsecond later, another key unlatches the modifier
+    now += 1;
+    machine.unlatch();
+    try std.testing.expect(machine.modifiers[0].state == .Free);
+    try std.testing.expect(machine.modifiers[0].last == 0);
+}
